@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+"""
+mfma_peak.py — Hand-written-assembly MFMA throughput benchmark.
+
+Measures deliverable MFMA peak (TFLOPS) for each gfx94x / gfx90a / gfx908
+matrix instruction by running a tight unrolled loop with no dependency
+chain, one workgroup per CU (occupancy=1).
+
+Design notes (this is a 2026-05-27 rewrite of an earlier 2022 carlus/haocong
+MFMA_bench.py + MEXP_bench_2.py pair, both since removed):
+  * sclk is measured at runtime via sysfs polling (no need to pass MHz)
+  * inst_iter underflow guarded
+  * CSV output via --csv
+  * Multiple trials per instruction, reports min/median/max
+  * --with-exp folds in the old MEXP softmax-fast-path mode (MFMA + fmac/exp/cvt)
+  * --dtype filter (bf16,fp16,int8,fp8,fp32,fp64,xf32)
+  * --instructions filter (substring match)
+  * Arch auto-detected from rocminfo
+
+Output (stdout, human-readable by default):
+
+  CU  instruction                            TFLOPS  ...
+  80  v_mfma_f32_16x16x16_bf16               216.4  implied=1320MHz  peak=1363  p90=1249  pipe_eff= 96.9%  (var 216.4-216.5)
+  80  v_mfma_f32_32x32x8_bf16                225.9  implied=1379MHz  peak=1401  p90=1375  pipe_eff= 98.4%  (var 223.8-226.0)
+  ...
+
+  TFLOPS    : measured (median across trials)
+  implied   : back-computed sclk if MFMA pipeline were 100% saturated
+  peak      : max sclk observed via hwmon during the run
+  p90       : 90th percentile sclk (filters between-launch idle dips)
+  pipe_eff  : implied / peak — close to 100% means the pipeline ran flat-out
+
+CSV (with --csv):
+  arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_peak,sclk_post,
+       sclk_spread,trials,tflops_med,tflops_min,tflops_max,
+       implied_sclk_mhz,pipe_eff,gflop_per_call
+"""
+
+from __future__ import print_function
+import argparse
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+# -------------------------------------------------------------------------
+# Data type tokens (kept identical to the original so the asm naming works)
+# -------------------------------------------------------------------------
+FP64, FP32, FP16, BF16, INT8, FP8, BF8, XF32 = [(i << 20) for i in range(8)]
+
+_DTYPE_STR = {FP64: "fp64", FP32: "fp32", FP16: "fp16", BF16: "bf16",
+              INT8: "int8", FP8: "fp8", BF8: "bf8", XF32: "xf32"}
+_DTYPE_ASM = {"fp64": "f64", "fp32": "f32", "fp16": "f16", "bf16": "bf16",
+              "int8": "i8", "fp8": "fp8", "bf8": "bf8", "xf32": "xf32"}
+
+
+def dtype_to_str(dt):
+    if isinstance(dt, (list, tuple)):
+        return _DTYPE_STR[dt[0]] + "_" + _DTYPE_STR[dt[1]]
+    return _DTYPE_STR[dt]
+
+
+def primary_dtype(dt):
+    """Return the canonical dtype tag used for filtering."""
+    if isinstance(dt, (list, tuple)):
+        # Both FP8 and BF8 fall under the FP8 family for filtering
+        return "fp8"
+    return _DTYPE_STR[dt]
+
+
+# -------------------------------------------------------------------------
+# Instruction descriptor
+# -------------------------------------------------------------------------
+class Mfma(object):
+    def __init__(self, m, n, k, dtype, cycle, v_a, v_b, a_c, blocks,
+                 cdna3=False, bf16_1k=False, sparse=False, name=None):
+        self.m = m
+        self.n = n
+        self.k = k
+        self.dtype = dtype
+        self.cycle = cycle
+        self.v_a = v_a
+        self.v_b = v_b
+        self.a_c = a_c
+        self.blocks = blocks
+        self.cdna3 = cdna3
+        self.bf16_1k = bf16_1k
+        self.sparse = sparse
+        self._custom_name = name
+        self.accvgpr_unified = False
+
+    def acc_type(self):
+        if isinstance(self.dtype, (list, tuple)):
+            a, b = self.dtype
+            assert a in (FP8, BF8) and b in (FP8, BF8)
+            return "f32"
+        if self.dtype == INT8:
+            return "i32"
+        if self.dtype == FP64:
+            return "f64"
+        return "f32"
+
+    def src_type(self):
+        if isinstance(self.dtype, (list, tuple)):
+            return _DTYPE_ASM[_DTYPE_STR[self.dtype[0]]] + "_" + \
+                   _DTYPE_ASM[_DTYPE_STR[self.dtype[1]]]
+        return _DTYPE_ASM[_DTYPE_STR[self.dtype]]
+
+    def name(self):
+        if self._custom_name:
+            return self._custom_name
+        acc = self.acc_type()
+        if self.cdna3:
+            trait = "{}x{}x{}_{}{}".format(
+                self.m, self.n, self.k,
+                ("{}b_".format(self.blocks) if self.blocks > 1 else ""),
+                self.src_type())
+        else:
+            trait = "{}x{}x{}{}".format(self.m, self.n, self.k, self.src_type())
+        prefix = "v_smfmac" if self.sparse else "v_mfma"
+        s = "{}_{}_{}".format(prefix, acc, trait)
+        if self.bf16_1k and self.dtype == BF16:
+            s += "_1k"
+        return s
+
+    def render(self, reg_d, reg_a, reg_b, reg_c):
+        n = self.name()
+        if self.accvgpr_unified:
+            return "{} v[{}], v[{}], v[{}], v[{}]".format(n, reg_d, reg_a, reg_b, reg_c)
+        return "{} a[{}], v[{}], v[{}], a[{}]".format(n, reg_d, reg_a, reg_b, reg_c)
+
+
+# -------------------------------------------------------------------------
+# Instruction catalogues (kept consistent with MFMA_bench.py / MEXP_bench_2.py)
+# -------------------------------------------------------------------------
+# CDNA3 (gfx94x) instructions
+CATALOG_GFX94X = [
+    # FP64
+    Mfma(16, 16, 4,  FP64, 32, 2, 2,  8, 1, cdna3=True),
+    Mfma( 4,  4, 4,  FP64, 16, 2, 2,  2, 4, cdna3=True),
+    # FP32
+    Mfma(16, 16, 1,  FP32, 32, 1, 1, 16, 4, cdna3=True),
+    Mfma(16, 16, 4,  FP32, 32, 1, 1,  4, 1, cdna3=True),
+    Mfma(32, 32, 1,  FP32, 64, 1, 1, 32, 2, cdna3=True),
+    Mfma(32, 32, 2,  FP32, 64, 1, 1, 16, 1, cdna3=True),
+    # FP16
+    Mfma(16, 16,  4, FP16, 32, 2, 2, 16, 4, cdna3=True),
+    Mfma(16, 16, 16, FP16, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32,  4, FP16, 64, 2, 2, 32, 2, cdna3=True),
+    Mfma(32, 32,  8, FP16, 32, 2, 2, 16, 1, cdna3=True),
+    # BF16
+    Mfma(16, 16,  4, BF16, 32, 2, 2, 16, 4, cdna3=True),
+    Mfma(16, 16, 16, BF16, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32,  4, BF16, 64, 2, 2, 32, 2, cdna3=True),
+    Mfma(32, 32,  8, BF16, 32, 2, 2, 16, 1, cdna3=True),
+    # INT8
+    Mfma(16, 16, 32, INT8, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32, 16, INT8, 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(16, 16,  4, INT8, 32, 1, 1, 16, 4, cdna3=True),
+    Mfma(32, 32,  4, INT8, 64, 1, 1, 32, 2, cdna3=True),
+    # XF32
+    Mfma(16, 16, 8,  XF32, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32, 4,  XF32, 32, 2, 2, 16, 1, cdna3=True),
+    # FP8 / BF8 families
+    Mfma(16, 16, 32, [FP8, FP8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(16, 16, 32, [FP8, BF8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(16, 16, 32, [BF8, FP8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(16, 16, 32, [BF8, BF8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32, 16, [FP8, FP8], 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(32, 32, 16, [FP8, BF8], 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(32, 32, 16, [BF8, FP8], 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(32, 32, 16, [BF8, BF8], 32, 2, 2, 16, 1, cdna3=True),
+]
+
+
+def select_catalog(arch):
+    # gfx908 / gfx90a not included here — we are MI300-class focused.
+    # If you need MI210/MI100/MI250/MI355X, extend CATALOG_GFX94X with the
+    # appropriate MFMA instruction descriptors (the older catalogues lived
+    # in this repo's git history before 2026-05-27).
+    if arch.startswith("gfx94"):
+        return CATALOG_GFX94X
+    raise SystemExit(
+        "Unsupported arch '{}'. This script currently targets gfx94x "
+        "(MI300X / MI308X). To add support for gfx908/gfx90a/gfx950, "
+        "extend CATALOG_GFX94X with the appropriate MFMA instruction "
+        "descriptors.".format(arch))
+
+
+# -------------------------------------------------------------------------
+# sysfs sclk discovery (used by the C++ host)
+# -------------------------------------------------------------------------
+def find_card_n(device=0):
+    """Return the /sys/class/drm/cardN index for HIP device `device`.
+
+    Strategy: enumerate cards that expose pp_dpm_sclk (= AMD GPUs in compute
+    mode), in PCI BDF order; pick the device-th one.
+    """
+    cards = []
+    for path in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/pp_dpm_sclk")):
+        m = re.search(r"card(\d+)/device/pp_dpm_sclk", path)
+        if not m:
+            continue
+        # Read PCI BDF for sort key
+        ue = path.rsplit("/", 1)[0] + "/uevent"
+        bdf = ""
+        try:
+            with open(ue, "r") as f:
+                for line in f:
+                    if line.startswith("PCI_SLOT_NAME="):
+                        bdf = line.strip().split("=", 1)[1]
+                        break
+        except IOError:
+            pass
+        cards.append((bdf, int(m.group(1))))
+    cards.sort()
+    if device < len(cards):
+        return cards[device][1]
+    return -1
+
+
+# -------------------------------------------------------------------------
+# C++ host template (single launcher; loads .co file via hipModuleLoad)
+# -------------------------------------------------------------------------
+CPP_TEMPLATE = r"""// auto-generated by mfma_peak.py
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <string>
+#include <thread>
+#include <atomic>
+#include <vector>
+#include <algorithm>
+#include <chrono>
+#include <hip/hip_runtime.h>
+
+#define HIP_CALL(c) do { hipError_t e = c; if (e != hipSuccess) { \
+    fprintf(stderr, "HIP %d: %s\n", (int)e, hipGetErrorString(e)); exit(1); } } while(0)
+
+// Read current sclk in MHz. Tries hwmon (most reliable, Hz-precision) first,
+// falls back to pp_dpm_sclk (DPM level marker). Returns MHz or -1.
+//
+// hwmon path (preferred):
+//   /sys/class/drm/cardN/device/hwmon/hwmonM/freq1_input  = current sclk in Hz
+//     (freq1_label says "sclk", freq2_label says "mclk")
+//
+// pp_dpm_sclk format varies by platform / SR-IOV:
+//   Bare metal:    "N: <MHZ>Mhz [*]"   one line per DPM level, * = active
+//   SR-IOV / virt: "S: <MHZ>Mhz *"     "S" line = continuous current MHz
+//                  "0: 500Mhz"
+//                  "1: 1850Mhz"
+static char g_hwmon_path[256] = "";
+static bool g_hwmon_resolved = false;
+
+static void resolve_hwmon_path(int card_n) {
+    if (g_hwmon_resolved) return;
+    g_hwmon_resolved = true;
+    // Find hwmonM directory, check freq1_label == "sclk"
+    for (int m = 0; m < 16; m++) {
+        char label_path[256];
+        snprintf(label_path, sizeof(label_path),
+                 "/sys/class/drm/card%d/device/hwmon/hwmon%d/freq1_label",
+                 card_n, m);
+        FILE* f = fopen(label_path, "r");
+        if (!f) continue;
+        char label[32] = {0};
+        if (fgets(label, sizeof(label), f)) {
+            // Strip trailing whitespace
+            for (char* p = label; *p; p++) if (*p == '\n' || *p == '\r') { *p = 0; break; }
+            if (strcmp(label, "sclk") == 0) {
+                snprintf(g_hwmon_path, sizeof(g_hwmon_path),
+                         "/sys/class/drm/card%d/device/hwmon/hwmon%d/freq1_input",
+                         card_n, m);
+            }
+        }
+        fclose(f);
+        if (g_hwmon_path[0]) break;
+    }
+}
+
+static int read_sclk_mhz(int card_n) {
+    resolve_hwmon_path(card_n);
+    if (g_hwmon_path[0]) {
+        FILE* f = fopen(g_hwmon_path, "r");
+        if (f) {
+            long long hz = -1;
+            if (fscanf(f, "%lld", &hz) == 1 && hz > 0) {
+                fclose(f);
+                return (int)(hz / 1000000LL);
+            }
+            fclose(f);
+        }
+    }
+    // Fallback: pp_dpm_sclk
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/drm/card%d/device/pp_dpm_sclk", card_n);
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    int mhz = -1;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strchr(line, '*')) {
+            const char* p = line;
+            while (*p && (*p == ' ' || *p == '\t')) p++;
+            const char* colon = strchr(p, ':');
+            if (colon) p = colon + 1;
+            int m = 0;
+            if (sscanf(p, " %dMhz", &m) == 1 || sscanf(p, " %dMHz", &m) == 1) {
+                mhz = m;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return mhz;
+}
+
+static std::atomic<bool> g_poll_run{false};
+static std::vector<int> g_sclk_samples;
+static int g_card_n = -1;
+
+static void poller_fn(int interval_us) {
+    while (g_poll_run.load()) {
+        int m = read_sclk_mhz(g_card_n);
+        if (m > 0) g_sclk_samples.push_back(m);
+        std::this_thread::sleep_for(std::chrono::microseconds(interval_us));
+    }
+}
+
+static int percentile_int(std::vector<int>& v, double p) {
+    if (v.empty()) return -1;
+    std::sort(v.begin(), v.end());
+    size_t idx = (size_t)(v.size() * p);
+    if (idx >= v.size()) idx = v.size() - 1;
+    return v[idx];
+}
+static int median_int(std::vector<int>& v) { return percentile_int(v, 0.5); }
+// "Effective sclk" = p90 — filters out between-launch idle samples (sclk
+// drops to ~90 MHz between short kernel launches; p90 captures the
+// loaded value).
+static int effective_int(std::vector<int>& v) { return percentile_int(v, 0.90); }
+
+int main(int argc, char** argv) {
+    if (argc < 10) {
+        fprintf(stderr, "usage: %s HSACO KERNEL TAG M N K BLOCKS CYCLES CARD_N "
+                       "[--csv] [--trials N]\n", argv[0]);
+        return 1;
+    }
+    const char* hsaco  = argv[1];
+    const char* kfunc  = argv[2];
+    const char* tag    = argv[3];
+    int M       = atoi(argv[4]);
+    int N       = atoi(argv[5]);
+    int K       = atoi(argv[6]);
+    int blocks  = atoi(argv[7]);
+    int cycles  = atoi(argv[8]);
+    g_card_n    = atoi(argv[9]);
+
+    int trials = 3;
+    bool csv = false;
+    for (int i = 10; i < argc; i++) {
+        if (strcmp(argv[i], "--csv") == 0) csv = true;
+        else if (strcmp(argv[i], "--trials") == 0 && i + 1 < argc) {
+            trials = atoi(argv[++i]);
+        }
+    }
+
+    HIP_CALL(hipSetDevice(0));
+    hipDeviceProp_t prop;
+    HIP_CALL(hipGetDeviceProperties(&prop, 0));
+    int num_cu = prop.multiProcessorCount;
+
+    hipModule_t mod;
+    hipFunction_t kf;
+    HIP_CALL(hipModuleLoad(&mod, hsaco));
+    HIP_CALL(hipModuleGetFunction(&kf, mod, kfunc));
+
+    // Pick a kernel iteration count that gives ~30 ms per launch
+    // (gives sclk time to ramp and stay at boost). Each kernel runs
+    // ~ blocks * M * N * K * 32 * inst_iter / cycles cycles per CU.
+    // Assume 1.4 GHz sustained sclk for sizing.
+    unsigned long long fmas_per_iter =
+        (unsigned long long)blocks * M * N * K * 32;
+    if (fmas_per_iter == 0) fmas_per_iter = 1;
+    unsigned int inst_iter = (unsigned int)
+        ((30ULL * 1000000ULL * 1400ULL * (unsigned long long)cycles)
+         / fmas_per_iter / 1000ULL);
+    if (inst_iter < 1) inst_iter = 1;
+    if (inst_iter > 1000000) inst_iter = 1000000;
+
+    struct {
+        float rand_seed;
+        unsigned int inst_iter;
+        int s_nop;
+    } args;
+    args.rand_seed = 0.5f;
+    args.inst_iter = inst_iter;
+    args.s_nop = 0;
+    size_t arg_size = sizeof(args);
+    void* config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args,
+                      HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_size,
+                      HIP_LAUNCH_PARAM_END};
+
+    int bdx = 256;
+    int gdx = num_cu;
+
+    // Warmup
+    for (int i = 0; i < 5; i++)
+        HIP_CALL(hipModuleLaunchKernel(kf, gdx, 1, 1, bdx, 1, 1, 0, 0, NULL, config));
+    HIP_CALL(hipDeviceSynchronize());
+
+    int sclk_pre = read_sclk_mhz(g_card_n);
+
+    std::vector<double> tflops_per_trial;
+    std::vector<int> sclk_eff_per_trial;   // p90 (effective during compute)
+    std::vector<int> sclk_max_per_trial;   // peak observed
+
+    for (int t = 0; t < trials; t++) {
+        hipEvent_t e0, e1;
+        hipEventCreate(&e0); hipEventCreate(&e1);
+
+        const int LOOPS = 30;
+
+        g_sclk_samples.clear();
+        g_poll_run.store(true);
+        std::thread poller(poller_fn, 2000);  // 2 ms (fast sampling)
+
+        HIP_CALL(hipDeviceSynchronize());
+        hipEventRecord(e0, 0);
+        for (int i = 0; i < LOOPS; i++)
+            HIP_CALL(hipModuleLaunchKernel(kf, gdx, 1, 1, bdx, 1, 1, 0, 0, NULL, config));
+        hipEventRecord(e1, 0);
+        hipEventSynchronize(e1);
+
+        g_poll_run.store(false);
+        poller.join();
+
+        float ms;
+        hipEventElapsedTime(&ms, e0, e1);
+        hipEventDestroy(e0); hipEventDestroy(e1);
+
+        double time_per = (double)ms / LOOPS;  // ms
+        double fmas_total = (double)2.0 * M * N * K * blocks * 4.0 * num_cu *
+                            (32.0 * inst_iter);
+        double tflops = fmas_total / (time_per * 1e-3) / 1e12;
+
+        int sclk_eff = effective_int(g_sclk_samples);
+        int sclk_mx  = g_sclk_samples.empty() ? -1 :
+                       *std::max_element(g_sclk_samples.begin(), g_sclk_samples.end());
+        tflops_per_trial.push_back(tflops);
+        sclk_eff_per_trial.push_back(sclk_eff);
+        sclk_max_per_trial.push_back(sclk_mx);
+    }
+
+    int sclk_post = read_sclk_mhz(g_card_n);
+    int sclk_eff  = median_int(sclk_eff_per_trial);   // median of per-trial p90
+    int sclk_mx   = sclk_max_per_trial.empty() ? -1 :
+                    *std::max_element(sclk_max_per_trial.begin(), sclk_max_per_trial.end());
+
+    std::sort(tflops_per_trial.begin(), tflops_per_trial.end());
+    double tflops_min = tflops_per_trial.front();
+    double tflops_max = tflops_per_trial.back();
+    double tflops_med = tflops_per_trial[tflops_per_trial.size() / 2];
+
+    int sclk_spread = (sclk_eff_per_trial.empty()) ? 0 :
+        (*std::max_element(sclk_eff_per_trial.begin(), sclk_eff_per_trial.end())
+         - *std::min_element(sclk_eff_per_trial.begin(), sclk_eff_per_trial.end()));
+
+    // "Implied sclk" = the sclk required to deliver tflops_med assuming 100 %
+    // MFMA pipeline efficiency. Compare against measured peak/p90 to see how
+    // close the pipeline ran to ideal.
+    //
+    //   tflops = 2 * M*N*K * blocks * 4 * num_cu * sclk_GHz / cycles
+    //   =>  sclk_MHz = tflops * cycles * 1000 /
+    //                  (2 * M*N*K * blocks * 4 * num_cu / 1000)
+    double fmas_per_cycle_per_cu = 2.0 * M * N * K * (double)blocks * 4.0;
+    double implied_sclk_mhz = 0.0;
+    if (fmas_per_cycle_per_cu > 0) {
+        implied_sclk_mhz = tflops_med * (double)cycles * 1.0e6
+                         / (fmas_per_cycle_per_cu * num_cu);
+    }
+    double pipeline_eff = (sclk_mx > 0) ? implied_sclk_mhz / (double)sclk_mx : 0.0;
+    double gflop_per_call = 2.0 * M * N * K * blocks * 4.0 * num_cu *
+                            (32.0 * inst_iter) / 1e9;
+
+    if (csv) {
+        printf("%s,%d,%s,%s,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.1f,%.4f,%.3f\n",
+               "gfx942", num_cu, tag, "_", sclk_pre, sclk_eff, sclk_mx,
+               sclk_post, sclk_spread, trials,
+               tflops_med, tflops_min, tflops_max,
+               implied_sclk_mhz, pipeline_eff, gflop_per_call);
+    } else {
+        printf("%2d  %-36s  %6.1f  implied=%5.0fMHz  peak=%4d  p90=%4d  "
+               "pipe_eff=%5.1f%%  (var %5.1f-%5.1f)\n",
+               num_cu, tag, tflops_med, implied_sclk_mhz, sclk_mx, sclk_eff,
+               pipeline_eff * 100, tflops_min, tflops_max);
+    }
+    return 0;
+}
+"""
+
+# -------------------------------------------------------------------------
+# ASM template (same scheme as MFMA_bench.py, with the v_fmac comma bug fixed
+# and the v_iter advance corrected to srcA + srcB)
+# -------------------------------------------------------------------------
+ASM_TEMPLATE = r"""// auto-generated by mfma_peak.py
+.text
+.global kernel_func
+.p2align 8
+.type kernel_func,@function
+
+.set v_end,     128
+.set s_rand,    12
+.set s_iter,    13
+.set s_nop_cnt, 14
+.set s_tmp,     15
+.set s_scale,   27
+.set a_end,     128
+
+kernel_func:
+    s_load_dword  s[s_rand],    s[0:1], 0
+    s_load_dword  s[s_iter],    s[0:1], 4
+    s_load_dword  s[s_nop_cnt], s[0:1], 8
+    s_waitcnt     lgkmcnt(0)
+    .cnt = 0
+    .rept 128
+        s_sub_u32 s[s_tmp], s[s_rand], .cnt
+        v_mov_b32 v[.cnt], s[s_tmp]
+        .cnt = .cnt + 1
+    .endr
+{scale_init}
+    .a_itr = 0
+    .v_itr = 0
+{exp_init}
+L_kernel_start:
+    s_sub_u32 s[s_iter], s[s_iter], 1
+    .rept 32
+        {bench_inst}
+        .a_itr = .a_itr + {a_iter}
+        .if .a_itr > a_end
+            .a_itr = 0
+        .endif
+        .v_itr = .v_itr + {v_iter}
+        .if .v_itr > v_end
+            .v_itr = 0
+        .endif
+{exp_advance}
+    .endr
+    s_cmp_gt_u32 s[s_iter], 0
+    s_cbranch_scc1 L_kernel_start
+    s_endpgm
+
+.rodata
+.p2align 6
+.amdhsa_kernel kernel_func
+    .amdhsa_group_segment_fixed_size 65536
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 256
+    .amdhsa_next_free_sgpr 32
+    .amdhsa_accum_offset 128
+    .amdhsa_ieee_mode 0
+    .amdhsa_dx10_clamp 0
+.end_amdhsa_kernel
+
+.amdgpu_metadata
+---
+amdhsa.version: [ 1, 0 ]
+amdhsa.kernels:
+  - .name: kernel_func
+    .symbol: kernel_func.kd
+    .sgpr_count: 32
+    .vgpr_count: 256
+    .kernarg_segment_align: 4
+    .kernarg_segment_size: 12
+    .group_segment_fixed_size: 65536
+    .private_segment_fixed_size: 0
+    .wavefront_size: 64
+    .reqd_workgroup_size : [256, 1, 1]
+    .max_flat_workgroup_size: 256
+    .args:
+    - {{ .name: rand_seed,   .size: 4, .offset:   0, .value_kind: by_value, .value_type: f32}}
+    - {{ .name: inst_blocks, .size: 4, .offset:   4, .value_kind: by_value, .value_type: i32}}
+    - {{ .name: s_nop,       .size: 4, .offset:   8, .value_kind: by_value, .value_type: i32}}
+...
+.end_amdgpu_metadata
+"""
+
+
+def render_asm(inst, with_exp):
+    """Generate the .s source for one instruction. with_exp folds in the
+    softmax fast-path triplet from MEXP_bench_2."""
+    a_iter = inst.a_c
+    v_iter = inst.v_a + inst.v_b   # bug-fix vs MFMA_bench.py
+
+    bench_inst_line = inst.render(
+        ".a_itr+0 :.a_itr+{}".format(a_iter - 1),
+        ".v_itr+0 :.v_itr+{}".format(inst.v_a - 1),
+        ".v_itr+{}:.v_itr+{}".format(inst.v_a, inst.v_a + inst.v_b - 1),
+        ".a_itr+0 :.a_itr+{}".format(a_iter - 1),
+    )
+
+    scale_init = ""
+    exp_init = ""
+    exp_advance = ""
+
+    if with_exp:
+        scale_init = "    s_mov_b32 s[s_scale], 0.883883"
+        exp_init = "    .v_exp_itr = v_end / 2"
+        # Comma fix vs MEXP_bench_2.py + use plain s_scale operand
+        bench_inst_line += "\n        v_fmac_f32 v[.v_exp_itr], s[s_scale], v[.v_exp_itr + 1]"
+        bench_inst_line += "\n        v_exp_f32  v[.v_exp_itr], v[.v_exp_itr]"
+        bench_inst_line += "\n        v_cvt_f16_f32 v[.v_exp_itr], v[.v_exp_itr]"
+        exp_advance = """        .v_exp_itr = .v_exp_itr + {}
+        .if .v_exp_itr > v_end
+            .v_exp_itr = 0
+        .endif""".format(v_iter)
+
+    return ASM_TEMPLATE.format(
+        scale_init=scale_init,
+        exp_init=exp_init,
+        bench_inst=bench_inst_line,
+        a_iter=a_iter,
+        v_iter=v_iter,
+        exp_advance=exp_advance,
+    )
+
+
+# -------------------------------------------------------------------------
+# Detect architecture
+# -------------------------------------------------------------------------
+def detect_arch():
+    for tool in ("/opt/rocm/bin/rocm_agent_enumerator", "rocm_agent_enumerator"):
+        try:
+            out = subprocess.check_output([tool], stderr=subprocess.STDOUT).decode()
+            for line in out.splitlines():
+                line = line.strip()
+                if line.startswith("gfx") and line != "gfx000":
+                    return line
+        except Exception:
+            pass
+    # Fallback: rocminfo
+    try:
+        out = subprocess.check_output(["rocminfo"], stderr=subprocess.STDOUT).decode()
+        m = re.search(r"Name:\s+(gfx[0-9a-z]+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "gfx942"  # final fallback
+
+
+# -------------------------------------------------------------------------
+# Build & run
+# -------------------------------------------------------------------------
+def have(path):
+    return os.path.exists(path)
+
+
+def hipcc_path():
+    for p in ("/opt/rocm/bin/hipcc", "hipcc"):
+        if have(p) or shutil.which(p):
+            return p
+    raise SystemExit("hipcc not found in /opt/rocm/bin or PATH")
+
+
+def clang_path():
+    for p in ("/opt/rocm/llvm/bin/clang++", "clang++"):
+        if have(p) or shutil.which(p):
+            return p
+    raise SystemExit("clang++ not found in /opt/rocm/llvm/bin or PATH")
+
+
+def compile_asm(arch, src, target):
+    cmd = [clang_path(), "-x", "assembler", "-target", "amdgcn--amdhsa",
+           "-mcpu={}".format(arch), src, "-o", target]
+    p = subprocess.run(cmd, capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError("asm compile failed:\n{}\nstderr:\n{}".format(
+            " ".join(cmd), p.stderr.decode()))
+
+
+def compile_host(src, target):
+    cmd = [hipcc_path(), "-O2", "-std=c++17", "-pthread", src, "-o", target]
+    p = subprocess.run(cmd, capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError("host compile failed:\n{}\nstderr:\n{}".format(
+            " ".join(cmd), p.stderr.decode()))
+
+
+def run_one(launcher, hsaco, tag, inst, card_n, trials, csv):
+    cmd = [launcher, hsaco, "kernel_func", tag,
+           str(inst.m), str(inst.n), str(inst.k),
+           str(inst.blocks), str(inst.cycle), str(card_n),
+           "--trials", str(trials)]
+    if csv:
+        cmd.append("--csv")
+    p = subprocess.run(cmd, capture_output=True)
+    if p.returncode != 0:
+        sys.stderr.write("[run failed] {}: {}\n".format(tag, p.stderr.decode().strip()))
+        return None
+    return p.stdout.decode().strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--arch", help="Override auto-detected gfxXXX (e.g. gfx942)")
+    ap.add_argument("--with-exp", action="store_true",
+                    help="Also run softmax fast-path mode (MFMA + fmac + exp + cvt)")
+    ap.add_argument("--dtype", default="all",
+                    help="Filter by primary dtype: bf16,fp16,int8,fp8,fp32,fp64,xf32,all")
+    ap.add_argument("--instructions", default=None,
+                    help="Substring filter on instruction name (e.g. 16x16x16_bf16)")
+    ap.add_argument("--csv", action="store_true", help="CSV output to stdout")
+    ap.add_argument("--trials", type=int, default=3, help="Trials per instruction")
+    ap.add_argument("--card", type=int, default=-1,
+                    help="Override /sys/class/drm/cardN index (auto-detected by default)")
+    ap.add_argument("--workdir", default="build/mfma_peak",
+                    help="Build/working directory")
+    args = ap.parse_args()
+
+    arch = args.arch or detect_arch()
+    catalog = select_catalog(arch)
+
+    dtype_filter = set(s.strip() for s in args.dtype.split(",")) \
+        if args.dtype != "all" else None
+
+    selected = []
+    for inst in catalog:
+        if dtype_filter and primary_dtype(inst.dtype) not in dtype_filter:
+            continue
+        if args.instructions and args.instructions not in inst.name():
+            continue
+        selected.append(inst)
+
+    if not selected:
+        sys.exit("No instructions match filter (dtype={}, instructions={})".format(
+            args.dtype, args.instructions))
+
+    card_n = args.card if args.card >= 0 else find_card_n(0)
+    if card_n < 0:
+        sys.stderr.write("WARN: could not auto-detect /sys/class/drm/cardN; "
+                         "set --card N manually. Continuing with N=1.\n")
+        card_n = 1
+
+    os.makedirs(args.workdir, exist_ok=True)
+    cpp_path = os.path.join(args.workdir, "launcher.cpp")
+    launcher = os.path.join(args.workdir, "launcher.exe")
+
+    with open(cpp_path, "w") as f:
+        f.write(CPP_TEMPLATE)
+    compile_host(cpp_path, launcher)
+
+    if not args.csv:
+        print("# arch={} card=/sys/class/drm/card{}  trials={}".format(
+            arch, card_n, args.trials), file=sys.stderr)
+        print("# implied = sclk required for measured TFLOPS at 100% pipeline")
+        print("# peak    = max sclk observed during compute (hwmon freq1_input)")
+        print("# pipe_eff = implied / peak (close to 100% means pipeline saturated)")
+        print("CU  instruction                            TFLOPS  ...")
+    else:
+        print("arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_peak,sclk_post,"
+              "sclk_spread,trials,tflops_med,tflops_min,tflops_max,"
+              "implied_sclk_mhz,pipe_eff,gflop_per_call")
+
+    modes = [("mfma", False)]
+    if args.with_exp:
+        modes.append(("exp", True))
+
+    for inst in selected:
+        for mode_name, with_exp in modes:
+            tag_name = inst.name() + ("_e" if with_exp else "")
+            s_path = os.path.join(args.workdir, "kernel_{}.s".format(tag_name))
+            co_path = os.path.join(args.workdir, "kernel_{}.co".format(tag_name))
+            with open(s_path, "w") as f:
+                f.write(render_asm(inst, with_exp))
+            try:
+                compile_asm(arch, s_path, co_path)
+            except RuntimeError as e:
+                sys.stderr.write("[asm fail] {}: {}\n".format(tag_name, str(e)[:200]))
+                continue
+            line = run_one(launcher, co_path, tag_name, inst, card_n,
+                           args.trials, args.csv)
+            if line:
+                print(line)
+                sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

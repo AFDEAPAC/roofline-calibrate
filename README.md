@@ -80,6 +80,60 @@ memcpy                   1828.5  1829.6    1835.1  1837.8  1821.5
 
 *(AMD Instinct MI308X, ROCm 7.2, array = 2.15 GB)*
 
+## MFMA Peak Benchmark (`benchmarks/mfma_peak.py`)
+
+Hand-written-assembly matrix-core throughput sweep for gfx94x (CDNA3). Drives
+each `v_mfma_*` instruction in a tight unrolled loop with no dependency chain
+(one workgroup per CU, occupancy = 1), then back-computes the implied sclk
+required to deliver the measured TFLOPS at 100 % pipeline efficiency and
+compares it against the **actual sclk read from sysfs** (`hwmon/freq1_input`)
+during the kernel run. This sidesteps the chicken-and-egg of "I need to know
+sclk to compute peak, but sclk is firmware-throttled and varies per workload".
+
+### Requirements
+
+- ROCm container (needs `/opt/rocm/llvm/bin/clang++` for `.s` → `.co` and
+  `/opt/rocm/bin/hipcc` for the host launcher)
+- Python 3.6+
+
+### Usage
+
+```bash
+# Inside a ROCm container, on a gfx942 host:
+python3 benchmarks/mfma_peak.py                       # full catalogue
+python3 benchmarks/mfma_peak.py --dtype bf16          # filter by dtype
+python3 benchmarks/mfma_peak.py --instructions 16x16x16_bf16
+python3 benchmarks/mfma_peak.py --with-exp            # also test softmax fast-path overlay
+python3 benchmarks/mfma_peak.py --csv > mfma.csv
+```
+
+### Example output (MI308X OAM, ROCm 7.2)
+
+```
+CU  instruction                            TFLOPS  ...
+80  v_mfma_f32_16x16x4_4b_bf16             112.6  implied=1374MHz  peak=1406  p90=1405  pipe_eff= 97.7%
+80  v_mfma_f32_16x16x16_bf16               216.4  implied=1321MHz  peak=1363  p90=1249  pipe_eff= 96.9%
+80  v_mfma_f32_32x32x4_2b_bf16             114.4  implied=1396MHz  peak=1406  p90=1405  pipe_eff= 99.3%
+80  v_mfma_f32_32x32x8_bf16                225.9  implied=1379MHz  peak=1401  p90=1375  pipe_eff= 98.4%
+```
+
+Interpretation:
+- **`TFLOPS`** — measured throughput across `--trials` runs (median)
+- **`implied`** — sclk required for that throughput if MFMA pipeline were 100 % saturated (back-computed from M·N·K·blocks·CUs·cycles)
+- **`peak`** — max sclk observed during the kernel via sysfs (`hwmon/freq1_input` if available, else `pp_dpm_sclk` DPM marker)
+- **`p90`** — 90th percentile of sclk samples (filters out between-launch idle dips)
+- **`pipe_eff`** — `implied / peak`; close to 100 % means the MFMA pipeline ran at full speed for the entire timed window
+
+The example above happens to show ~226 TFLOPS BF16 deliverable peak,
+against the analytical ceiling of `80 × 2048 × peak_sclk_GHz`. The gap
+between a GPU's published DPM ceiling sclk and the sclk actually
+selected under sustained compute varies by board, firmware revision,
+partition mode (CPX / NPS / SR-IOV), and thermal headroom — so
+absolute TFLOPS will differ across platforms. Run `mfma_peak.py` on
+your own hardware to characterize. The `pipe_eff` column tells you
+whether the MFMA pipeline was actually saturated during the run, which
+is the platform-independent metric.
+
 ## Project structure
 
 ```
@@ -89,7 +143,9 @@ roofline-calibrate/
 │   ├── bench_common.h       # Shared: HIP_CHECK, Stats, bench helpers, GPU info
 │   └── types.h              # v4f, v2f, v2d, v4d vector types
 └── benchmarks/
-    └── stream_ops.hip       # Full 7-operation benchmark
+    ├── stream_ops.hip       # 7-op HBM bandwidth benchmark
+    ├── gemm_roofline.hip    # hipBLASLt GEMM sweep across shapes × dtypes
+    └── mfma_peak.py         # raw MFMA throughput per gfx94x instruction (self-contained, generates .s + .cpp)
 ```
 
 To add a new benchmark, drop a `.hip` file into `benchmarks/` and run `make`.
