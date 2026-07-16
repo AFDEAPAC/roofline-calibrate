@@ -31,7 +31,7 @@ Output (stdout, human-readable by default):
   pipe_eff  : implied / peak — close to 100% means the pipeline ran flat-out
 
 CSV (with --csv):
-  arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_peak,sclk_post,
+  arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_boost,sclk_post,
        sclk_spread,trials,tflops_med,tflops_min,tflops_max,
        implied_sclk_mhz,pipe_eff,gflop_per_call
 """
@@ -71,11 +71,26 @@ def primary_dtype(dt):
 
 
 # -------------------------------------------------------------------------
+# gfx950 (CDNA4) scaled MFMA — v_mfma_scale_f32_16x16x128_f8f6f4
+#
+# One instruction handles fp8/fp6/fp4 operands; the operand's VGPR-tuple
+# size and the CBSZ (SrcA) / BLGP (SrcB) selector encode the element format.
+# K=128 → 32 elements/lane → tuple bytes = 32 * bits/8 → VGPR count below.
+# The number of MACs (hence FLOPs = 2*M*N*K) is identical across formats;
+# only the pipeline cycle count differs, so measured TFLOPS is the honest
+# per-format deliverable peak.
+# -------------------------------------------------------------------------
+F8F6F4_VGPR = {0: 8, 1: 8, 2: 6, 3: 6, 4: 4}   # cbsz/blgp code -> operand VGPRs
+F8F6F4_NAME = {0: "fp8", 1: "bf8", 2: "fp6", 3: "bf6", 4: "fp4"}
+
+
+# -------------------------------------------------------------------------
 # Instruction descriptor
 # -------------------------------------------------------------------------
 class Mfma(object):
     def __init__(self, m, n, k, dtype, cycle, v_a, v_b, a_c, blocks,
-                 cdna3=False, bf16_1k=False, sparse=False, name=None):
+                 cdna3=False, bf16_1k=False, sparse=False, name=None,
+                 scaled=False, cbsz=0, blgp=0):
         self.m = m
         self.n = n
         self.k = k
@@ -90,6 +105,27 @@ class Mfma(object):
         self.sparse = sparse
         self._custom_name = name
         self.accvgpr_unified = False
+        # gfx950 scaled f8f6f4 (MXFP4 / scaled-fp8) support
+        self.scaled = scaled
+        self.cbsz = cbsz
+        self.blgp = blgp
+        if scaled:
+            # SrcA/SrcB tuple width and accumulator (4x f32) derive from format
+            self.v_a = F8F6F4_VGPR[cbsz]
+            self.v_b = F8F6F4_VGPR[blgp]
+            self.a_c = 4
+
+    def asm_mnemonic(self):
+        """The mnemonic actually emitted into the .s (no format suffix)."""
+        if self.scaled:
+            return "v_mfma_scale_f32_{}x{}x{}_f8f6f4".format(self.m, self.n, self.k)
+        return self.name()
+
+    def filter_tag(self):
+        """Tag used by the --dtype filter."""
+        if self.scaled:
+            return "fp4" if (self.cbsz == 4 and self.blgp == 4) else "fp8"
+        return primary_dtype(self.dtype)
 
     def acc_type(self):
         if isinstance(self.dtype, (list, tuple)):
@@ -111,6 +147,11 @@ class Mfma(object):
     def name(self):
         if self._custom_name:
             return self._custom_name
+        if self.scaled:
+            # display/tag name carries the per-operand format combo
+            return "v_mfma_scale_f32_{}x{}x{}_f8f6f4_{}_{}".format(
+                self.m, self.n, self.k,
+                F8F6F4_NAME[self.cbsz], F8F6F4_NAME[self.blgp])
         acc = self.acc_type()
         if self.cdna3:
             trait = "{}x{}x{}_{}{}".format(
@@ -174,8 +215,43 @@ CATALOG_GFX94X = [
     Mfma(32, 32, 16, [BF8, BF8], 32, 2, 2, 16, 1, cdna3=True),
 ]
 
+# CDNA4 (gfx950 / MI350 / MI355X) instructions.
+#
+# Superset of the CDNA3 catalogue plus the double-K native ops that give
+# CDNA4 its 2x (fp8) / 4x (fp4) matrix throughput over CDNA3, and the new
+# block-scaled MXFP4 instruction v_mfma_scale_f32_16x16x128_f8f6f4.
+#
+# `cycle` is the architectural pipeline latency used only for the
+# implied-sclk / pipe_eff diagnostic; measured TFLOPS is cycle-independent
+# (it is FLOPs_executed / wall_time). Values below target the datasheet
+# rate at 2.4 GHz on 256 CU (bf16 K=32 -> 16 cyc -> 2.5 PFLOPS, fp8 -> 2x,
+# fp4 -> 4x) so pipe_eff reads as "fraction of the ISA-max rate achieved".
+CATALOG_GFX950 = [
+    # BF16 — CDNA4 double-K (a16w4 up-converts fp4 weight to bf16 for these)
+    Mfma(16, 16, 32, BF16, 16, 4, 4,  4, 1),
+    Mfma(32, 32, 16, BF16, 32, 4, 4, 16, 1),
+    # BF16 — CDNA3-compatible (base-rate reference)
+    Mfma(16, 16, 16, BF16, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32,  8, BF16, 32, 2, 2, 16, 1, cdna3=True),
+    # FP16 — CDNA4 double-K
+    Mfma(16, 16, 32, FP16, 16, 4, 4,  4, 1),
+    Mfma(32, 32, 16, FP16, 32, 4, 4, 16, 1),
+    # FP8 / BF8 — CDNA3-compatible OCP-fp8 (base-rate reference)
+    Mfma(16, 16, 32, [FP8, FP8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32, 16, [FP8, FP8], 32, 2, 2, 16, 1, cdna3=True),
+    # Scaled f8f6f4 (K=128) — the CDNA4 MXFP4 / scaled-fp8 matrix path.
+    #   fp4 x fp4  -> MXFP4 dense peak (a4w4)          ~4x bf16
+    #   fp8 x fp4  -> mixed, a8w4's actual instruction (fp8 act x fp4 weight)
+    #   fp8 x fp8  -> scaled OCP-fp8 through the f8f6f4 pipe
+    Mfma(16, 16, 128, FP8, 16, 0, 0, 4, 1, scaled=True, cbsz=4, blgp=4),
+    Mfma(16, 16, 128, FP8, 32, 0, 0, 4, 1, scaled=True, cbsz=0, blgp=4),
+    Mfma(16, 16, 128, FP8, 32, 0, 0, 4, 1, scaled=True, cbsz=0, blgp=0),
+]
+
 
 def select_catalog(arch):
+    if arch.startswith("gfx950") or arch.startswith("gfx9-4"):
+        return CATALOG_GFX950
     # gfx908 / gfx90a not included here — we are MI300-class focused.
     # If you need MI210/MI100/MI250/MI355X, extend CATALOG_GFX94X with the
     # appropriate MFMA instruction descriptors (the older catalogues lived
@@ -183,10 +259,9 @@ def select_catalog(arch):
     if arch.startswith("gfx94"):
         return CATALOG_GFX94X
     raise SystemExit(
-        "Unsupported arch '{}'. This script currently targets gfx94x "
-        "(MI300X / MI308X). To add support for gfx908/gfx90a/gfx950, "
-        "extend CATALOG_GFX94X with the appropriate MFMA instruction "
-        "descriptors.".format(arch))
+        "Unsupported arch '{}'. This script targets gfx94x (MI300X / MI308X, "
+        "CATALOG_GFX94X) and gfx950 (MI350 / MI355X, CATALOG_GFX950). To add "
+        "gfx908 / gfx90a, extend with the appropriate MFMA descriptors.".format(arch))
 
 
 # -------------------------------------------------------------------------
@@ -318,6 +393,28 @@ static int read_sclk_mhz(int card_n) {
     return mhz;
 }
 
+// Highest sclk DPM level (MHz) from pp_dpm_sclk = the boost ceiling. Used as a
+// robust pipe_eff denominator when the live sclk sensor under-reports: some
+// MI350-class (gfx950) firmwares leave hwmon freq1_input and the pp_dpm_sclk
+// '*' current marker parked near idle even under full matrix load, which would
+// otherwise yield a nonsensical pipe_eff > 100%.
+static int read_dpm_max_mhz(int card_n) {
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/drm/card%d/device/pp_dpm_sclk", card_n);
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    int mx = -1, m;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        const char* p = strchr(line, ':');
+        p = p ? p + 1 : line;
+        if (sscanf(p, " %dMhz", &m) == 1 || sscanf(p, " %dMHz", &m) == 1)
+            if (m > mx) mx = m;
+    }
+    fclose(f);
+    return mx;
+}
+
 static std::atomic<bool> g_poll_run{false};
 static std::vector<int> g_sclk_samples;
 static int g_card_n = -1;
@@ -372,6 +469,9 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CALL(hipGetDeviceProperties(&prop, 0));
     int num_cu = prop.multiProcessorCount;
+    char archname[64];
+    snprintf(archname, sizeof(archname), "%s", prop.gcnArchName);
+    for (char* p = archname; *p; ++p) if (*p == ':') { *p = 0; break; }  // strip :sramecc+:xnack-
 
     hipModule_t mod;
     hipFunction_t kf;
@@ -482,20 +582,29 @@ int main(int argc, char** argv) {
         implied_sclk_mhz = tflops_med * (double)cycles * 1.0e6
                          / (fmas_per_cycle_per_cu * num_cu);
     }
-    double pipeline_eff = (sclk_mx > 0) ? implied_sclk_mhz / (double)sclk_mx : 0.0;
+    // pipe_eff denominator = boost ceiling. Prefer the live sensor peak, but
+    // when it under-reports (broken/parked sclk telemetry, common on gfx950),
+    // fall back to the DPM max so pipe_eff stays physically meaningful (it then
+    // reads as "fraction of max boost clock the matrix pipe effectively held").
+    int sclk_dpm_max = read_dpm_max_mhz(g_card_n);
+    int sclk_boost = sclk_mx;
+    if (sclk_dpm_max > sclk_boost) sclk_boost = sclk_dpm_max;
+    bool sclk_sensor_ok = (sclk_mx > 0 && implied_sclk_mhz <= (double)sclk_mx * 1.05);
+    double pipeline_eff = (sclk_boost > 0) ? implied_sclk_mhz / (double)sclk_boost : 0.0;
     double gflop_per_call = 2.0 * M * N * K * blocks * 4.0 * num_cu *
                             (32.0 * inst_iter) / 1e9;
 
     if (csv) {
         printf("%s,%d,%s,%s,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.1f,%.4f,%.3f\n",
-               "gfx942", num_cu, tag, "_", sclk_pre, sclk_eff, sclk_mx,
+               archname, num_cu, tag, "_", sclk_pre, sclk_eff, sclk_boost,
                sclk_post, sclk_spread, trials,
                tflops_med, tflops_min, tflops_max,
                implied_sclk_mhz, pipeline_eff, gflop_per_call);
     } else {
-        printf("%2d  %-36s  %6.1f  implied=%5.0fMHz  peak=%4d  p90=%4d  "
+        printf("%2d  %-36s  %6.1f  implied=%5.0fMHz  boost=%4d%s  p90=%4d  "
                "pipe_eff=%5.1f%%  (var %5.1f-%5.1f)\n",
-               num_cu, tag, tflops_med, implied_sclk_mhz, sclk_mx, sclk_eff,
+               num_cu, tag, tflops_med, implied_sclk_mhz, sclk_boost,
+               sclk_sensor_ok ? "" : "*", sclk_eff,
                pipeline_eff * 100, tflops_min, tflops_max);
     }
     return 0;
@@ -631,6 +740,114 @@ def render_asm(inst, with_exp):
 
 
 # -------------------------------------------------------------------------
+# Scaled MFMA (gfx950 v_mfma_scale_f32_16x16x128_f8f6f4) code generator
+#
+# Layout differs from the generic path: SrcA/SrcB/SrcC/D are all VGPR (the
+# scaled op has no AGPR form), and there are two extra scale-VGPR operands
+# plus cbsz/blgp modifiers.  Dependency-free loop = fixed read-only SrcA
+# (v0..), SrcB (v8..), scales (v16,v17) and SrcC (v24:27); only the write
+# destination D rotates over a pool of independent 4-VGPR accumulators, so
+# no MFMA ever reads another MFMA's result (0 NOPs, pipeline stays full).
+# Placeholders use @NAME@ to avoid clashing with the metadata's literal
+# braces.
+# -------------------------------------------------------------------------
+_SCALE_A_VGPR = 16
+_SCALE_B_VGPR = 17
+_SRC_C_VGPR = 24            # read-only accumulator source, v[24:27]
+_ACC_POOL_START = 32        # rotating destinations v[32:127] -> 24 groups
+_ACC_POOL_LAST = 124
+
+SCALED_ASM_TEMPLATE = r"""// auto-generated by mfma_peak.py (scaled f8f6f4)
+.text
+.global kernel_func
+.p2align 8
+.type kernel_func,@function
+
+.set s_rand,    12
+.set s_iter,    13
+.set s_nop_cnt, 14
+.set s_tmp,     15
+
+kernel_func:
+    s_load_dword  s[s_rand],    s[0:1], 0
+    s_load_dword  s[s_iter],    s[0:1], 4
+    s_load_dword  s[s_nop_cnt], s[0:1], 8
+    s_waitcnt     lgkmcnt(0)
+    .cnt = 0
+    .rept 128
+        s_sub_u32 s[s_tmp], s[s_rand], .cnt
+        v_mov_b32 v[.cnt], s[s_tmp]
+        .cnt = .cnt + 1
+    .endr
+    .d_itr = @POOLSTART@
+L_kernel_start:
+    s_sub_u32 s[s_iter], s[s_iter], 1
+    .rept 32
+        @BENCH@
+        .d_itr = .d_itr + 4
+        .if .d_itr > @POOLLAST@
+            .d_itr = @POOLSTART@
+        .endif
+    .endr
+    s_cmp_gt_u32 s[s_iter], 0
+    s_cbranch_scc1 L_kernel_start
+    s_endpgm
+
+.rodata
+.p2align 6
+.amdhsa_kernel kernel_func
+    .amdhsa_group_segment_fixed_size 65536
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 256
+    .amdhsa_next_free_sgpr 32
+    .amdhsa_accum_offset 128
+    .amdhsa_ieee_mode 0
+    .amdhsa_dx10_clamp 0
+.end_amdhsa_kernel
+
+.amdgpu_metadata
+---
+amdhsa.version: [ 1, 0 ]
+amdhsa.kernels:
+  - .name: kernel_func
+    .symbol: kernel_func.kd
+    .sgpr_count: 32
+    .vgpr_count: 256
+    .kernarg_segment_align: 4
+    .kernarg_segment_size: 12
+    .group_segment_fixed_size: 65536
+    .private_segment_fixed_size: 0
+    .wavefront_size: 64
+    .reqd_workgroup_size : [256, 1, 1]
+    .max_flat_workgroup_size: 256
+    .args:
+    - { .name: rand_seed,   .size: 4, .offset:   0, .value_kind: by_value, .value_type: f32}
+    - { .name: inst_blocks, .size: 4, .offset:   4, .value_kind: by_value, .value_type: i32}
+    - { .name: s_nop,       .size: 4, .offset:   8, .value_kind: by_value, .value_type: i32}
+...
+.end_amdgpu_metadata
+"""
+
+
+def render_scaled_asm(inst):
+    """Generate the .s source for a scaled f8f6f4 instruction."""
+    a_hi = inst.v_a - 1                 # SrcA = v[0:v_a-1]
+    b_lo, b_hi = 8, 8 + inst.v_b - 1    # SrcB = v[8:8+v_b-1]
+    bench = ("{mn} v[.d_itr:.d_itr+3], v[0:{a_hi}], v[{b_lo}:{b_hi}], "
+             "v[{c}:{c3}], v{sa}, v{sb} cbsz:{cbsz} blgp:{blgp}").format(
+        mn=inst.asm_mnemonic(), a_hi=a_hi, b_lo=b_lo, b_hi=b_hi,
+        c=_SRC_C_VGPR, c3=_SRC_C_VGPR + 3,
+        sa=_SCALE_A_VGPR, sb=_SCALE_B_VGPR,
+        cbsz=inst.cbsz, blgp=inst.blgp)
+    return (SCALED_ASM_TEMPLATE
+            .replace("@BENCH@", bench)
+            .replace("@POOLSTART@", str(_ACC_POOL_START))
+            .replace("@POOLLAST@", str(_ACC_POOL_LAST)))
+
+
+# -------------------------------------------------------------------------
 # Detect architecture
 # -------------------------------------------------------------------------
 def detect_arch():
@@ -732,7 +949,7 @@ def main():
 
     selected = []
     for inst in catalog:
-        if dtype_filter and primary_dtype(inst.dtype) not in dtype_filter:
+        if dtype_filter and inst.filter_tag() not in dtype_filter:
             continue
         if args.instructions and args.instructions not in inst.name():
             continue
@@ -759,12 +976,13 @@ def main():
     if not args.csv:
         print("# arch={} card=/sys/class/drm/card{}  trials={}".format(
             arch, card_n, args.trials), file=sys.stderr)
-        print("# implied = sclk required for measured TFLOPS at 100% pipeline")
-        print("# peak    = max sclk observed during compute (hwmon freq1_input)")
-        print("# pipe_eff = implied / peak (close to 100% means pipeline saturated)")
+        print("# implied  = sclk required for measured TFLOPS at 100% pipeline")
+        print("# boost    = sclk boost ceiling (live sensor peak, or DPM max if"
+              " the sensor under-reports; '*' = DPM-max fallback used)")
+        print("# pipe_eff = implied / boost (close to 100% means pipeline saturated)")
         print("CU  instruction                            TFLOPS  ...")
     else:
-        print("arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_peak,sclk_post,"
+        print("arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_boost,sclk_post,"
               "sclk_spread,trials,tflops_med,tflops_min,tflops_max,"
               "implied_sclk_mhz,pipe_eff,gflop_per_call")
 
@@ -774,11 +992,14 @@ def main():
 
     for inst in selected:
         for mode_name, with_exp in modes:
+            if with_exp and inst.scaled:
+                continue   # softmax overlay not defined for the scaled path
             tag_name = inst.name() + ("_e" if with_exp else "")
             s_path = os.path.join(args.workdir, "kernel_{}.s".format(tag_name))
             co_path = os.path.join(args.workdir, "kernel_{}.co".format(tag_name))
             with open(s_path, "w") as f:
-                f.write(render_asm(inst, with_exp))
+                f.write(render_scaled_asm(inst) if inst.scaled
+                        else render_asm(inst, with_exp))
             try:
                 compile_asm(arch, s_path, co_path)
             except RuntimeError as e:
