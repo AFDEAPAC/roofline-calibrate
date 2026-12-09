@@ -31,7 +31,7 @@ Output (stdout, human-readable by default):
   pipe_eff  : implied / peak — close to 100% means the pipeline ran flat-out
 
 CSV (with --csv):
-  arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_boost,sclk_post,
+  arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_peak,sclk_post,
        sclk_spread,trials,tflops_med,tflops_min,tflops_max,
        implied_sclk_mhz,pipe_eff,gflop_per_call
 """
@@ -310,11 +310,12 @@ def select_catalog(arch):
 # -------------------------------------------------------------------------
 # sysfs sclk discovery (used by the C++ host)
 # -------------------------------------------------------------------------
-def find_card_n(device=0):
+def find_card_n(device=0, hip_bdf=None):
     """Return the /sys/class/drm/cardN index for HIP device `device`.
 
     Strategy: enumerate cards that expose pp_dpm_sclk (= AMD GPUs in compute
-    mode), in PCI BDF order; pick the device-th one.
+    mode), in PCI BDF order; pick the one at PCI address `hip_bdf` (as
+    reported by HIP for the device), else the device-th one.
     """
     cards = []
     for path in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/pp_dpm_sclk")):
@@ -334,6 +335,9 @@ def find_card_n(device=0):
             pass
         cards.append((bdf, int(m.group(1))))
     cards.sort()
+    for bdf, n in cards:
+        if hip_bdf and bdf.lower() == hip_bdf.lower():
+            return n
     if device < len(cards):
         return cards[device][1]
     return -1
@@ -436,11 +440,10 @@ static int read_sclk_mhz(int card_n) {
     return mhz;
 }
 
-// Highest sclk DPM level (MHz) from pp_dpm_sclk = the boost ceiling. Used as a
-// robust pipe_eff denominator when the live sclk sensor under-reports: some
-// MI350-class (gfx950) firmwares leave hwmon freq1_input and the pp_dpm_sclk
-// '*' current marker parked near idle even under full matrix load, which would
-// otherwise yield a nonsensical pipe_eff > 100%.
+// Highest sclk DPM level (MHz) from pp_dpm_sclk = the boost ceiling. Used as
+// the pipe_eff denominator only when the live sclk sensor under-reports
+// (hwmon freq1_input / the pp_dpm_sclk '*' marker missing or parked near
+// idle), which would otherwise yield a nonsensical pipe_eff > 100%.
 static int read_dpm_max_mhz(int card_n) {
     char path[128];
     snprintf(path, sizeof(path), "/sys/class/drm/card%d/device/pp_dpm_sclk", card_n);
@@ -484,6 +487,14 @@ static int median_int(std::vector<int>& v) { return percentile_int(v, 0.5); }
 static int effective_int(std::vector<int>& v) { return percentile_int(v, 0.90); }
 
 int main(int argc, char** argv) {
+    // "--bdf": print the PCI address of HIP device 0 (the device the kernels
+    // run on), so the caller can pick the matching /sys/class/drm/cardN.
+    if (argc == 2 && strcmp(argv[1], "--bdf") == 0) {
+        char bdf[32] = "";
+        HIP_CALL(hipDeviceGetPCIBusId(bdf, sizeof(bdf), 0));
+        printf("%s\n", bdf);
+        return 0;
+    }
     if (argc < 10) {
         fprintf(stderr, "usage: %s HSACO KERNEL TAG M N K BLOCKS CYCLES CARD_N "
                        "[--csv] [--trials N]\n", argv[0]);
@@ -523,14 +534,10 @@ int main(int argc, char** argv) {
 
     // Pick a kernel iteration count that gives ~30 ms per launch
     // (gives sclk time to ramp and stay at boost). Each kernel runs
-    // ~ blocks * M * N * K * 32 * inst_iter / cycles cycles per CU.
+    // 32 * inst_iter MFMAs of `cycles` cycles each per wave.
     // Assume 1.4 GHz sustained sclk for sizing.
-    unsigned long long fmas_per_iter =
-        (unsigned long long)blocks * M * N * K * 32;
-    if (fmas_per_iter == 0) fmas_per_iter = 1;
     unsigned int inst_iter = (unsigned int)
-        ((30ULL * 1000000ULL * 1400ULL * (unsigned long long)cycles)
-         / fmas_per_iter / 1000ULL);
+        (30ULL * 1400ULL * 1000ULL / (32ULL * (cycles > 0 ? cycles : 1)));
     if (inst_iter < 1) inst_iter = 1;
     if (inst_iter > 1000000) inst_iter = 1000000;
 
@@ -625,28 +632,31 @@ int main(int argc, char** argv) {
         implied_sclk_mhz = tflops_med * (double)cycles * 1.0e6
                          / (fmas_per_cycle_per_cu * num_cu);
     }
-    // pipe_eff denominator = boost ceiling. Prefer the live sensor peak, but
-    // when it under-reports (broken/parked sclk telemetry, common on gfx950),
-    // fall back to the DPM max so pipe_eff stays physically meaningful (it then
-    // reads as "fraction of max boost clock the matrix pipe effectively held").
-    int sclk_dpm_max = read_dpm_max_mhz(g_card_n);
-    int sclk_boost = sclk_mx;
-    if (sclk_dpm_max > sclk_boost) sclk_boost = sclk_dpm_max;
+    // pipe_eff denominator = peak sclk seen by the live sensor. Only when the
+    // sensor under-reports (no or parked sclk telemetry: the implied sclk is
+    // more than 5 % above its peak), fall back to the DPM max so pipe_eff
+    // stays physically meaningful (it then reads as "fraction of max boost
+    // clock the matrix pipe effectively held"); '*' flags the fallback.
     bool sclk_sensor_ok = (sclk_mx > 0 && implied_sclk_mhz <= (double)sclk_mx * 1.05);
-    double pipeline_eff = (sclk_boost > 0) ? implied_sclk_mhz / (double)sclk_boost : 0.0;
+    int sclk_peak = sclk_mx;
+    if (!sclk_sensor_ok) {
+        int sclk_dpm_max = read_dpm_max_mhz(g_card_n);
+        if (sclk_dpm_max > sclk_peak) sclk_peak = sclk_dpm_max;
+    }
+    double pipeline_eff = (sclk_peak > 0) ? implied_sclk_mhz / (double)sclk_peak : 0.0;
     double gflop_per_call = 2.0 * M * N * K * blocks * 4.0 * num_cu *
                             (32.0 * inst_iter) / 1e9;
 
     if (csv) {
         printf("%s,%d,%s,%s,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.1f,%.4f,%.3f\n",
-               archname, num_cu, tag, "_", sclk_pre, sclk_eff, sclk_boost,
+               archname, num_cu, tag, "_", sclk_pre, sclk_eff, sclk_peak,
                sclk_post, sclk_spread, trials,
                tflops_med, tflops_min, tflops_max,
                implied_sclk_mhz, pipeline_eff, gflop_per_call);
     } else {
-        printf("%2d  %-36s  %6.1f  implied=%5.0fMHz  boost=%4d%s  p90=%4d  "
+        printf("%2d  %-36s  %6.1f  implied=%5.0fMHz  peak=%4d%s  p90=%4d  "
                "pipe_eff=%5.1f%%  (var %5.1f-%5.1f)\n",
-               num_cu, tag, tflops_med, implied_sclk_mhz, sclk_boost,
+               num_cu, tag, tflops_med, implied_sclk_mhz, sclk_peak,
                sclk_sensor_ok ? "" : "*", sclk_eff,
                pipeline_eff * 100, tflops_min, tflops_max);
     }
@@ -959,6 +969,12 @@ def compile_host(src, target):
             " ".join(cmd), p.stderr.decode()))
 
 
+def query_hip_bdf(launcher):
+    """PCI address of HIP device 0 (the GPU the kernels run on), or None."""
+    p = subprocess.run([launcher, "--bdf"], capture_output=True)
+    return p.stdout.decode().strip() if p.returncode == 0 else None
+
+
 def run_one(launcher, hsaco, tag, inst, card_n, trials, csv):
     cmd = [launcher, hsaco, "kernel_func", tag,
            str(inst.m), str(inst.n), str(inst.k),
@@ -1010,12 +1026,6 @@ def main():
         sys.exit("No instructions match filter (dtype={}, instructions={})".format(
             args.dtype, args.instructions))
 
-    card_n = args.card if args.card >= 0 else find_card_n(0)
-    if card_n < 0:
-        sys.stderr.write("WARN: could not auto-detect /sys/class/drm/cardN; "
-                         "set --card N manually. Continuing with N=1.\n")
-        card_n = 1
-
     os.makedirs(args.workdir, exist_ok=True)
     cpp_path = os.path.join(args.workdir, "launcher.cpp")
     launcher = os.path.join(args.workdir, "launcher.exe")
@@ -1024,16 +1034,23 @@ def main():
         f.write(CPP_TEMPLATE)
     compile_host(cpp_path, launcher)
 
+    card_n = args.card if args.card >= 0 else \
+        find_card_n(0, query_hip_bdf(launcher))
+    if card_n < 0:
+        sys.stderr.write("WARN: could not auto-detect /sys/class/drm/cardN; "
+                         "set --card N manually. Continuing with N=1.\n")
+        card_n = 1
+
     if not args.csv:
         print("# arch={} card=/sys/class/drm/card{}  trials={}".format(
             arch, card_n, args.trials), file=sys.stderr)
-        print("# implied  = sclk required for measured TFLOPS at 100% pipeline")
-        print("# boost    = sclk boost ceiling (live sensor peak, or DPM max if"
-              " the sensor under-reports; '*' = DPM-max fallback used)")
-        print("# pipe_eff = implied / boost (close to 100% means pipeline saturated)")
+        print("# implied = sclk required for measured TFLOPS at 100% pipeline")
+        print("# peak    = max sclk observed during compute (hwmon freq1_input);"
+              " '*' = sensor under-reports, DPM max used instead")
+        print("# pipe_eff = implied / peak (close to 100% means pipeline saturated)")
         print("CU  instruction                            TFLOPS  ...")
     else:
-        print("arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_boost,sclk_post,"
+        print("arch,cu,instruction,reserved,sclk_pre,sclk_p90,sclk_peak,sclk_post,"
               "sclk_spread,trials,tflops_med,tflops_min,tflops_max,"
               "implied_sclk_mhz,pipe_eff,gflop_per_call")
 
