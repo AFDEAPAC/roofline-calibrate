@@ -26,6 +26,7 @@ Requires ROCm / HIP toolchain (`hipcc`).
 
 ```bash
 make                                    # default: gfx942 (MI300X/MI308X)
+make ARCHFLAG=--offload-arch=gfx950     # MI350X/MI355X
 make ARCHFLAG=--offload-arch=gfx90a     # MI210/MI250X
 make ARCHFLAG=--offload-arch=gfx1100    # RDNA3
 ```
@@ -82,7 +83,7 @@ memcpy                   1828.5  1829.6    1835.1  1837.8  1821.5
 
 ## MFMA Peak Benchmark (`benchmarks/mfma_peak.py`)
 
-Hand-written-assembly matrix-core throughput sweep for gfx94x (CDNA3). Drives
+Hand-written-assembly matrix-core throughput sweep for gfx94x (CDNA3) and gfx950 (CDNA4). Drives
 each `v_mfma_*` instruction in a tight unrolled loop with no dependency chain
 (one workgroup per CU, occupancy = 1), then back-computes the implied sclk
 required to deliver the measured TFLOPS at 100 % pipeline efficiency and
@@ -93,19 +94,26 @@ sclk to compute peak, but sclk is firmware-throttled and varies per workload".
 ### Requirements
 
 - ROCm container (needs `/opt/rocm/llvm/bin/clang++` for `.s` → `.co` and
-  `/opt/rocm/bin/hipcc` for the host launcher)
+  `/opt/rocm/bin/hipcc` for the host launcher, or `clang++` / `hipcc` on `PATH`)
 - Python 3.6+
 
 ### Usage
 
 ```bash
-# Inside a ROCm container, on a gfx942 host:
+# Inside a ROCm container, on a gfx942 or gfx950 host (arch auto-detected):
 python3 benchmarks/mfma_peak.py                       # full catalogue
 python3 benchmarks/mfma_peak.py --dtype bf16          # filter by dtype
 python3 benchmarks/mfma_peak.py --instructions 16x16x16_bf16
 python3 benchmarks/mfma_peak.py --with-exp            # also test softmax fast-path overlay
 python3 benchmarks/mfma_peak.py --csv > mfma.csv
+
+# gfx950 (MI350X/MI355X) only: f8f6f4 ops (FP8/FP6/FP4), plain and block-scaled (MXFP)
+python3 benchmarks/mfma_peak.py --dtype fp6,fp4
+python3 benchmarks/mfma_peak.py --instructions scale
 ```
+
+The kernels run on HIP device 0 (select a GPU with `HIP_VISIBLE_DEVICES`); sclk
+is read from that GPU's `/sys/class/drm/cardN` (`--card N` overrides).
 
 ### Example output (MI308X OAM, ROCm 7.2)
 
@@ -120,7 +128,7 @@ CU  instruction                            TFLOPS  ...
 Interpretation:
 - **`TFLOPS`** — measured throughput across `--trials` runs (median)
 - **`implied`** — sclk required for that throughput if MFMA pipeline were 100 % saturated (back-computed from M·N·K·blocks·CUs·cycles)
-- **`peak`** — max sclk observed during the kernel via sysfs (`hwmon/freq1_input` if available, else `pp_dpm_sclk` DPM marker)
+- **`peak`** — max sclk observed during the kernel via sysfs (`hwmon/freq1_input` if available, else `pp_dpm_sclk` DPM marker); a trailing `*` means the sensor under-reported and the highest `pp_dpm_sclk` level is shown instead
 - **`p90`** — 90th percentile of sclk samples (filters out between-launch idle dips)
 - **`pipe_eff`** — `implied / peak`; close to 100 % means the MFMA pipeline ran at full speed for the entire timed window
 
@@ -145,7 +153,7 @@ roofline-calibrate/
 └── benchmarks/
     ├── stream_ops.hip       # 7-op HBM bandwidth benchmark
     ├── gemm_roofline.hip    # hipBLASLt GEMM sweep across shapes × dtypes
-    └── mfma_peak.py         # raw MFMA throughput per gfx94x instruction (self-contained, generates .s + .cpp)
+    └── mfma_peak.py         # raw MFMA throughput per gfx94x / gfx950 instruction (self-contained, generates .s + .cpp)
 ```
 
 To add a new benchmark, drop a `.hip` file into `benchmarks/` and run `make`.
