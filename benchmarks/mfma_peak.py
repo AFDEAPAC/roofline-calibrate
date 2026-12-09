@@ -532,12 +532,27 @@ int main(int argc, char** argv) {
     HIP_CALL(hipModuleLoad(&mod, hsaco));
     HIP_CALL(hipModuleGetFunction(&kf, mod, kfunc));
 
-    // Pick a kernel iteration count that gives ~30 ms per launch
-    // (gives sclk time to ramp and stay at boost). Each kernel runs
-    // 32 * inst_iter MFMAs of `cycles` cycles each per wave.
-    // Assume 1.4 GHz sustained sclk for sizing.
-    unsigned int inst_iter = (unsigned int)
-        (30ULL * 1400ULL * 1000ULL / (32ULL * (cycles > 0 ? cycles : 1)));
+    // Pick a kernel iteration count: each kernel runs 32 * inst_iter MFMAs
+    // of `cycles` cycles each per wave. Assume 1.4 GHz sustained sclk for
+    // sizing.
+    unsigned int inst_iter;
+    if (strncmp(archname, "gfx950", 6) == 0) {
+        // ~30 ms per launch for every op (gives sclk time to ramp and
+        // stay at boost, and the sclk telemetry time to follow).
+        inst_iter = (unsigned int)
+            (30ULL * 1400ULL * 1000ULL / (32ULL * (cycles > 0 ? cycles : 1)));
+    } else {
+        // gfx94x: the original sizing, kept so that results stay
+        // comparable with earlier runs. The launch length scales with
+        // cycles^2 / (blocks * M * N * K): ~30 ms when the two are equal,
+        // shorter for high-K ops.
+        unsigned long long fmas_per_iter =
+            (unsigned long long)blocks * M * N * K * 32;
+        if (fmas_per_iter == 0) fmas_per_iter = 1;
+        inst_iter = (unsigned int)
+            ((30ULL * 1000000ULL * 1400ULL * (unsigned long long)cycles)
+             / fmas_per_iter / 1000ULL);
+    }
     if (inst_iter < 1) inst_iter = 1;
     if (inst_iter > 1000000) inst_iter = 1000000;
 
