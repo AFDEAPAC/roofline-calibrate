@@ -84,14 +84,15 @@ struct DtypeDef {
     int in_bytes;                   // bytes per A/B element
     int out_bytes;                  // bytes per C element
     double flops_per_cu_per_clock;  // MFMA throughput (CDNA3)
+    double flops_cdna4;             // MFMA throughput (CDNA4, gfx950)
 };
 
 static DtypeDef dtypes[] = {
-    {"FP16", HIP_R_16F,  HIP_R_16F,  HIP_R_16F,  HIPBLAS_COMPUTE_32F, HIP_R_32F, 2, 2, 2048},
-    {"BF16", HIP_R_16BF, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F, HIP_R_32F, 2, 2, 2048},
-    {"FP32", HIP_R_32F,  HIP_R_32F,  HIP_R_32F,  HIPBLAS_COMPUTE_32F, HIP_R_32F, 4, 4, 1024},
+    {"FP16", HIP_R_16F,  HIP_R_16F,  HIP_R_16F,  HIPBLAS_COMPUTE_32F, HIP_R_32F, 2, 2, 2048, 4096},
+    {"BF16", HIP_R_16BF, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F, HIP_R_32F, 2, 2, 2048, 4096},
+    {"FP32", HIP_R_32F,  HIP_R_32F,  HIP_R_32F,  HIPBLAS_COMPUTE_32F, HIP_R_32F, 4, 4, 1024, 256},
     {"FP8",  HIP_R_8F_E4M3_FNUZ, HIP_R_8F_E4M3_FNUZ, HIP_R_16F,
-             HIPBLAS_COMPUTE_32F, HIP_R_32F, 1, 2, 4096},
+             HIPBLAS_COMPUTE_32F, HIP_R_32F, 1, 2, 4096, 8192},
 };
 
 static constexpr int NUM_DTYPES = sizeof(dtypes) / sizeof(dtypes[0]);
@@ -117,6 +118,16 @@ int main(int argc, char** argv) {
     if (shapes.empty()) shapes = default_shapes();
 
     GpuInfo gpu = get_gpu_info();
+
+    // CDNA4 (gfx950): its own MFMA rates, and FP8 is the OCP E4M3 encoding
+    // (CDNA3: FNUZ).
+    if (strncmp(gpu.prop.gcnArchName, "gfx950", 6) == 0) {
+        for (auto& dt : dtypes) {
+            dt.flops_per_cu_per_clock = dt.flops_cdna4;
+            if (dt.a_type == HIP_R_8F_E4M3_FNUZ)
+                dt.a_type = dt.b_type = HIP_R_8F_E4M3;
+        }
+    }
 
     printf("=== GEMM Roofline Benchmark (hipBLASLt) ===\n");
     print_gpu_info(gpu);
