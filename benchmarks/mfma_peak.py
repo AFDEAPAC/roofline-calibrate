@@ -2,9 +2,9 @@
 """
 mfma_peak.py — Hand-written-assembly MFMA throughput benchmark.
 
-Measures deliverable MFMA peak (TFLOPS) for each gfx94x / gfx90a / gfx908
-matrix instruction by running a tight unrolled loop with no dependency
-chain, one workgroup per CU (occupancy=1).
+Measures deliverable MFMA peak (TFLOPS) for each gfx94x (CDNA3) / gfx950
+(CDNA4) matrix instruction by running a tight unrolled loop with no
+dependency chain, one workgroup per CU (occupancy=1).
 
 Design notes (this is a 2026-05-27 rewrite of an earlier 2022 carlus/haocong
 MFMA_bench.py + MEXP_bench_2.py pair, both since removed):
@@ -13,7 +13,7 @@ MFMA_bench.py + MEXP_bench_2.py pair, both since removed):
   * CSV output via --csv
   * Multiple trials per instruction, reports min/median/max
   * --with-exp folds in the old MEXP softmax-fast-path mode (MFMA + fmac/exp/cvt)
-  * --dtype filter (bf16,fp16,int8,fp8,fp32,fp64,xf32)
+  * --dtype filter (bf16,fp16,int8,fp8,fp32,fp64,xf32; gfx950: also fp6,fp4)
   * --instructions filter (substring match)
   * Arch auto-detected from rocminfo
 
@@ -71,14 +71,15 @@ def primary_dtype(dt):
 
 
 # -------------------------------------------------------------------------
-# gfx950 (CDNA4) scaled MFMA — v_mfma_scale_f32_16x16x128_f8f6f4
+# gfx950 (CDNA4) f8f6f4 MFMA — v_mfma[_scale]_f32_{16x16x128,32x32x64}_f8f6f4
 #
 # One instruction handles fp8/fp6/fp4 operands; the operand's VGPR-tuple
 # size and the CBSZ (SrcA) / BLGP (SrcB) selector encode the element format.
-# K=128 → 32 elements/lane → tuple bytes = 32 * bits/8 → VGPR count below.
+# 32 elements/lane → tuple bytes = 32 * bits/8 → VGPR count below.
 # The number of MACs (hence FLOPs = 2*M*N*K) is identical across formats;
-# only the pipeline cycle count differs, so measured TFLOPS is the honest
-# per-format deliverable peak.
+# only the pipeline cycle count differs (2x if either operand is fp8/bf8),
+# so measured TFLOPS is the honest per-format deliverable peak. The
+# v_mfma_scale_* form adds one E8M0 block scale per operand (MXFP).
 # -------------------------------------------------------------------------
 F8F6F4_VGPR = {0: 8, 1: 8, 2: 6, 3: 6, 4: 4}   # cbsz/blgp code -> operand VGPRs
 F8F6F4_NAME = {0: "fp8", 1: "bf8", 2: "fp6", 3: "bf6", 4: "fp4"}
@@ -90,7 +91,7 @@ F8F6F4_NAME = {0: "fp8", 1: "bf8", 2: "fp6", 3: "bf6", 4: "fp4"}
 class Mfma(object):
     def __init__(self, m, n, k, dtype, cycle, v_a, v_b, a_c, blocks,
                  cdna3=False, bf16_1k=False, sparse=False, name=None,
-                 scaled=False, cbsz=0, blgp=0):
+                 f8f6f4=False, scaled=False, cbsz=0, blgp=0):
         self.m = m
         self.n = n
         self.k = k
@@ -105,26 +106,28 @@ class Mfma(object):
         self.sparse = sparse
         self._custom_name = name
         self.accvgpr_unified = False
-        # gfx950 scaled f8f6f4 (MXFP4 / scaled-fp8) support
+        # gfx950 f8f6f4 support (scaled = the block-scaled v_mfma_scale_* form)
+        self.f8f6f4 = f8f6f4 or scaled
         self.scaled = scaled
         self.cbsz = cbsz
         self.blgp = blgp
-        if scaled:
-            # SrcA/SrcB tuple width and accumulator (4x f32) derive from format
+        if self.f8f6f4:
+            # SrcA/SrcB tuple width derives from the operand format
             self.v_a = F8F6F4_VGPR[cbsz]
             self.v_b = F8F6F4_VGPR[blgp]
-            self.a_c = 4
 
     def asm_mnemonic(self):
         """The mnemonic actually emitted into the .s (no format suffix)."""
-        if self.scaled:
-            return "v_mfma_scale_f32_{}x{}x{}_f8f6f4".format(self.m, self.n, self.k)
+        if self.f8f6f4:
+            return "v_mfma{}_f32_{}x{}x{}_f8f6f4".format(
+                "_scale" if self.scaled else "", self.m, self.n, self.k)
         return self.name()
 
     def filter_tag(self):
         """Tag used by the --dtype filter."""
-        if self.scaled:
-            return "fp4" if (self.cbsz == 4 and self.blgp == 4) else "fp8"
+        if self.f8f6f4:
+            # widest operand: fp8/bf8 -> "fp8", fp6/bf6 -> "fp6", fp4 -> "fp4"
+            return "fp{}".format(max(self.v_a, self.v_b))
         return primary_dtype(self.dtype)
 
     def acc_type(self):
@@ -147,10 +150,10 @@ class Mfma(object):
     def name(self):
         if self._custom_name:
             return self._custom_name
-        if self.scaled:
+        if self.f8f6f4:
             # display/tag name carries the per-operand format combo
-            return "v_mfma_scale_f32_{}x{}x{}_f8f6f4_{}_{}".format(
-                self.m, self.n, self.k,
+            return "{}_{}_{}".format(
+                self.asm_mnemonic(),
                 F8F6F4_NAME[self.cbsz], F8F6F4_NAME[self.blgp])
         acc = self.acc_type()
         if self.cdna3:
@@ -215,45 +218,85 @@ CATALOG_GFX94X = [
     Mfma(32, 32, 16, [BF8, BF8], 32, 2, 2, 16, 1, cdna3=True),
 ]
 
-# CDNA4 (gfx950 / MI350 / MI355X) instructions.
+# CDNA4 (gfx950 / MI350X / MI355X) instructions.
 #
-# Superset of the CDNA3 catalogue plus the double-K native ops that give
-# CDNA4 its 2x (fp8) / 4x (fp4) matrix throughput over CDNA3, and the new
-# block-scaled MXFP4 instruction v_mfma_scale_f32_16x16x128_f8f6f4.
+# The CDNA3 opcodes keep their cycle counts, except FP64 16x16x4 (2x the
+# cycles) and XF32 (removed). New in CDNA4: the double-K FP16 / BF16 / INT8
+# ops (twice the K of their CDNA3 counterparts in the same number of cycles)
+# and the f8f6f4 ops for FP8 / FP6 / FP4 operands, plain or block-scaled
+# (MXFP).
+#
+# FP64 4x4x4_4b: the opcode table of the CDNA4 ISA guide lists 32 cycles,
+# but its required-waits entries are the CDNA3 ones; the CDNA3 value (16)
+# is used.
 #
 # `cycle` is the architectural pipeline latency used only for the
 # implied-sclk / pipe_eff diagnostic; measured TFLOPS is cycle-independent
-# (it is FLOPs_executed / wall_time). Values below target the datasheet
-# rate at 2.4 GHz on 256 CU (bf16 K=32 -> 16 cyc -> 2.5 PFLOPS, fp8 -> 2x,
-# fp4 -> 4x) so pipe_eff reads as "fraction of the ISA-max rate achieved".
+# (it is FLOPs_executed / wall_time).
 CATALOG_GFX950 = [
-    # BF16 — CDNA4 double-K (a16w4 up-converts fp4 weight to bf16 for these)
-    Mfma(16, 16, 32, BF16, 16, 4, 4,  4, 1),
-    Mfma(32, 32, 16, BF16, 32, 4, 4, 16, 1),
-    # BF16 — CDNA3-compatible (base-rate reference)
+    # FP64
+    Mfma(16, 16, 4,  FP64, 64, 2, 2,  8, 1, cdna3=True),
+    Mfma( 4,  4, 4,  FP64, 16, 2, 2,  2, 4, cdna3=True),
+    # FP32
+    Mfma(16, 16, 1,  FP32, 32, 1, 1, 16, 4, cdna3=True),
+    Mfma(16, 16, 4,  FP32, 32, 1, 1,  4, 1, cdna3=True),
+    Mfma(32, 32, 1,  FP32, 64, 1, 1, 32, 2, cdna3=True),
+    Mfma(32, 32, 2,  FP32, 64, 1, 1, 16, 1, cdna3=True),
+    # FP16 (last two: CDNA4 double-K)
+    Mfma(16, 16,  4, FP16, 32, 2, 2, 16, 4, cdna3=True),
+    Mfma(16, 16, 16, FP16, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32,  4, FP16, 64, 2, 2, 32, 2, cdna3=True),
+    Mfma(32, 32,  8, FP16, 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(16, 16, 32, FP16, 16, 4, 4,  4, 1, cdna3=True),
+    Mfma(32, 32, 16, FP16, 32, 4, 4, 16, 1, cdna3=True),
+    # BF16 (last two: CDNA4 double-K)
+    Mfma(16, 16,  4, BF16, 32, 2, 2, 16, 4, cdna3=True),
     Mfma(16, 16, 16, BF16, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32,  4, BF16, 64, 2, 2, 32, 2, cdna3=True),
     Mfma(32, 32,  8, BF16, 32, 2, 2, 16, 1, cdna3=True),
-    # FP16 — CDNA4 double-K
-    Mfma(16, 16, 32, FP16, 16, 4, 4,  4, 1),
-    Mfma(32, 32, 16, FP16, 32, 4, 4, 16, 1),
-    # FP8 / BF8 — CDNA3-compatible OCP-fp8 (base-rate reference)
+    Mfma(16, 16, 32, BF16, 16, 4, 4,  4, 1, cdna3=True),
+    Mfma(32, 32, 16, BF16, 32, 4, 4, 16, 1, cdna3=True),
+    # INT8 (last two: CDNA4 double-K)
+    Mfma(16, 16, 32, INT8, 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(32, 32, 16, INT8, 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(16, 16,  4, INT8, 32, 1, 1, 16, 4, cdna3=True),
+    Mfma(32, 32,  4, INT8, 64, 1, 1, 32, 2, cdna3=True),
+    Mfma(16, 16, 64, INT8, 16, 4, 4,  4, 1, cdna3=True),
+    Mfma(32, 32, 32, INT8, 32, 4, 4, 16, 1, cdna3=True),
+    # FP8 / BF8 families (CDNA3 opcodes; half the f8f6f4 fp8 rate)
     Mfma(16, 16, 32, [FP8, FP8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(16, 16, 32, [FP8, BF8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(16, 16, 32, [BF8, FP8], 16, 2, 2,  4, 1, cdna3=True),
+    Mfma(16, 16, 32, [BF8, BF8], 16, 2, 2,  4, 1, cdna3=True),
     Mfma(32, 32, 16, [FP8, FP8], 32, 2, 2, 16, 1, cdna3=True),
-    # Scaled f8f6f4 (K=128) — the CDNA4 MXFP4 / scaled-fp8 matrix path.
-    #   fp4 x fp4  -> MXFP4 dense peak (a4w4)          ~4x bf16
-    #   fp8 x fp4  -> mixed, a8w4's actual instruction (fp8 act x fp4 weight)
-    #   fp8 x fp8  -> scaled OCP-fp8 through the f8f6f4 pipe
-    Mfma(16, 16, 128, FP8, 16, 0, 0, 4, 1, scaled=True, cbsz=4, blgp=4),
-    Mfma(16, 16, 128, FP8, 32, 0, 0, 4, 1, scaled=True, cbsz=0, blgp=4),
-    Mfma(16, 16, 128, FP8, 32, 0, 0, 4, 1, scaled=True, cbsz=0, blgp=0),
+    Mfma(32, 32, 16, [FP8, BF8], 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(32, 32, 16, [BF8, FP8], 32, 2, 2, 16, 1, cdna3=True),
+    Mfma(32, 32, 16, [BF8, BF8], 32, 2, 2, 16, 1, cdna3=True),
+    # f8f6f4 — cbsz (SrcA) / blgp (SrcB): 0 = fp8, 2 = fp6, 4 = fp4.
+    # 16 cycles (16x16x128) / 32 cycles (32x32x64); 2x if either is fp8.
+    Mfma(16, 16, 128, FP8, 32, 0, 0,  4, 1, f8f6f4=True, cbsz=0, blgp=0),
+    Mfma(16, 16, 128, FP8, 16, 0, 0,  4, 1, f8f6f4=True, cbsz=2, blgp=2),
+    Mfma(16, 16, 128, FP8, 16, 0, 0,  4, 1, f8f6f4=True, cbsz=4, blgp=4),
+    Mfma(32, 32,  64, FP8, 64, 0, 0, 16, 1, f8f6f4=True, cbsz=0, blgp=0),
+    Mfma(32, 32,  64, FP8, 32, 0, 0, 16, 1, f8f6f4=True, cbsz=2, blgp=2),
+    Mfma(32, 32,  64, FP8, 32, 0, 0, 16, 1, f8f6f4=True, cbsz=4, blgp=4),
+    # Block-scaled f8f6f4 — the MXFP8 / MXFP6 / MXFP4 matrix path
+    # (fp8 x fp4 = mixed formats: fp8 activations x fp4 weights).
+    Mfma(16, 16, 128, FP8, 32, 0, 0,  4, 1, scaled=True, cbsz=0, blgp=0),
+    Mfma(16, 16, 128, FP8, 32, 0, 0,  4, 1, scaled=True, cbsz=0, blgp=4),
+    Mfma(16, 16, 128, FP8, 16, 0, 0,  4, 1, scaled=True, cbsz=2, blgp=2),
+    Mfma(16, 16, 128, FP8, 16, 0, 0,  4, 1, scaled=True, cbsz=4, blgp=4),
+    Mfma(32, 32,  64, FP8, 64, 0, 0, 16, 1, scaled=True, cbsz=0, blgp=0),
+    Mfma(32, 32,  64, FP8, 32, 0, 0, 16, 1, scaled=True, cbsz=2, blgp=2),
+    Mfma(32, 32,  64, FP8, 32, 0, 0, 16, 1, scaled=True, cbsz=4, blgp=4),
 ]
 
 
 def select_catalog(arch):
-    if arch.startswith("gfx950") or arch.startswith("gfx9-4"):
+    if arch.startswith("gfx950"):
         return CATALOG_GFX950
-    # gfx908 / gfx90a not included here — we are MI300-class focused.
-    # If you need MI210/MI100/MI250/MI355X, extend CATALOG_GFX94X with the
+    # gfx908 / gfx90a not included here — we are MI300 / MI350-class focused.
+    # If you need MI210/MI100/MI250, extend CATALOG_GFX94X with the
     # appropriate MFMA instruction descriptors (the older catalogues lived
     # in this repo's git history before 2026-05-27).
     if arch.startswith("gfx94"):
@@ -740,24 +783,23 @@ def render_asm(inst, with_exp):
 
 
 # -------------------------------------------------------------------------
-# Scaled MFMA (gfx950 v_mfma_scale_f32_16x16x128_f8f6f4) code generator
+# f8f6f4 MFMA (gfx950 v_mfma[_scale]_f32_*_f8f6f4) code generator
 #
-# Layout differs from the generic path: SrcA/SrcB/SrcC/D are all VGPR (the
-# scaled op has no AGPR form), and there are two extra scale-VGPR operands
-# plus cbsz/blgp modifiers.  Dependency-free loop = fixed read-only SrcA
-# (v0..), SrcB (v8..), scales (v16,v17) and SrcC (v24:27); only the write
-# destination D rotates over a pool of independent 4-VGPR accumulators, so
-# no MFMA ever reads another MFMA's result (0 NOPs, pipeline stays full).
+# Layout differs from the generic path: SrcA/SrcB/SrcC/D are all VGPR, there
+# are cbsz/blgp modifiers and, for the scaled op, two extra scale-VGPR
+# operands.  Dependency-free loop = fixed read-only SrcA (v0..), SrcB
+# (v8..), scales (v16,v17) and SrcC (v24..); only the write destination D
+# rotates over a pool of independent accumulators (4 VGPRs each for 16x16,
+# 16 for 32x32), so no MFMA ever reads another MFMA's result (0 NOPs,
+# pipeline stays full).
 # Placeholders use @NAME@ to avoid clashing with the metadata's literal
 # braces.
 # -------------------------------------------------------------------------
 _SCALE_A_VGPR = 16
 _SCALE_B_VGPR = 17
-_SRC_C_VGPR = 24            # read-only accumulator source, v[24:27]
-_ACC_POOL_START = 32        # rotating destinations v[32:127] -> 24 groups
-_ACC_POOL_LAST = 124
+_SRC_C_VGPR = 24            # read-only accumulator source, v[24:27] / v[24:39]
 
-SCALED_ASM_TEMPLATE = r"""// auto-generated by mfma_peak.py (scaled f8f6f4)
+F8F6F4_ASM_TEMPLATE = r"""// auto-generated by mfma_peak.py (f8f6f4)
 .text
 .global kernel_func
 .p2align 8
@@ -784,7 +826,7 @@ L_kernel_start:
     s_sub_u32 s[s_iter], s[s_iter], 1
     .rept 32
         @BENCH@
-        .d_itr = .d_itr + 4
+        .d_itr = .d_itr + @ACC@
         .if .d_itr > @POOLLAST@
             .d_itr = @POOLSTART@
         .endif
@@ -831,20 +873,28 @@ amdhsa.kernels:
 """
 
 
-def render_scaled_asm(inst):
-    """Generate the .s source for a scaled f8f6f4 instruction."""
+def render_f8f6f4_asm(inst):
+    """Generate the .s source for a (scaled) f8f6f4 instruction."""
     a_hi = inst.v_a - 1                 # SrcA = v[0:v_a-1]
     b_lo, b_hi = 8, 8 + inst.v_b - 1    # SrcB = v[8:8+v_b-1]
-    bench = ("{mn} v[.d_itr:.d_itr+3], v[0:{a_hi}], v[{b_lo}:{b_hi}], "
-             "v[{c}:{c3}], v{sa}, v{sb} cbsz:{cbsz} blgp:{blgp}").format(
-        mn=inst.asm_mnemonic(), a_hi=a_hi, b_lo=b_lo, b_hi=b_hi,
-        c=_SRC_C_VGPR, c3=_SRC_C_VGPR + 3,
-        sa=_SCALE_A_VGPR, sb=_SCALE_B_VGPR,
+    acc = inst.a_c                      # VGPRs per accumulator (SrcC, D)
+    c_hi = _SRC_C_VGPR + acc - 1
+    # rotating destinations: 8-aligned groups after SrcC, up to v127
+    # (16x16: v[32:127] -> 24 groups; 32x32: v[40:119] -> 5 groups)
+    pool_start = (c_hi + 8) // 8 * 8
+    pool_last = pool_start + ((128 - pool_start) // acc - 1) * acc
+    scales = ", v{}, v{}".format(_SCALE_A_VGPR, _SCALE_B_VGPR) \
+        if inst.scaled else ""
+    bench = ("{mn} v[.d_itr:.d_itr+{d}], v[0:{a_hi}], v[{b_lo}:{b_hi}], "
+             "v[{c}:{c_hi}]{scales} cbsz:{cbsz} blgp:{blgp}").format(
+        mn=inst.asm_mnemonic(), d=acc - 1, a_hi=a_hi, b_lo=b_lo, b_hi=b_hi,
+        c=_SRC_C_VGPR, c_hi=c_hi, scales=scales,
         cbsz=inst.cbsz, blgp=inst.blgp)
-    return (SCALED_ASM_TEMPLATE
+    return (F8F6F4_ASM_TEMPLATE
             .replace("@BENCH@", bench)
-            .replace("@POOLSTART@", str(_ACC_POOL_START))
-            .replace("@POOLLAST@", str(_ACC_POOL_LAST)))
+            .replace("@ACC@", str(acc))
+            .replace("@POOLSTART@", str(pool_start))
+            .replace("@POOLLAST@", str(pool_last)))
 
 
 # -------------------------------------------------------------------------
@@ -930,7 +980,8 @@ def main():
     ap.add_argument("--with-exp", action="store_true",
                     help="Also run softmax fast-path mode (MFMA + fmac + exp + cvt)")
     ap.add_argument("--dtype", default="all",
-                    help="Filter by primary dtype: bf16,fp16,int8,fp8,fp32,fp64,xf32,all")
+                    help="Filter by primary dtype: bf16,fp16,int8,fp8,fp32,fp64,xf32,"
+                         "fp6,fp4,all")
     ap.add_argument("--instructions", default=None,
                     help="Substring filter on instruction name (e.g. 16x16x16_bf16)")
     ap.add_argument("--csv", action="store_true", help="CSV output to stdout")
@@ -992,13 +1043,13 @@ def main():
 
     for inst in selected:
         for mode_name, with_exp in modes:
-            if with_exp and inst.scaled:
-                continue   # softmax overlay not defined for the scaled path
+            if with_exp and inst.f8f6f4:
+                continue   # softmax overlay not defined for the f8f6f4 path
             tag_name = inst.name() + ("_e" if with_exp else "")
             s_path = os.path.join(args.workdir, "kernel_{}.s".format(tag_name))
             co_path = os.path.join(args.workdir, "kernel_{}.co".format(tag_name))
             with open(s_path, "w") as f:
-                f.write(render_scaled_asm(inst) if inst.scaled
+                f.write(render_f8f6f4_asm(inst) if inst.f8f6f4
                         else render_asm(inst, with_exp))
             try:
                 compile_asm(arch, s_path, co_path)
